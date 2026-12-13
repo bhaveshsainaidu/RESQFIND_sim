@@ -96,6 +96,13 @@ async def ensure_initialized():
         await _apply_scenario(simulation_state.get("scenario_id") or "kerry_flood")
 
 
+@app.middleware("http")
+async def _cold_start_guard(request, call_next):
+    """Guarantee simulation topology exists on any cold-started serverless route."""
+    await ensure_initialized()
+    return await call_next(request)
+
+
 def get_db():
     """Get a new SQLite connection with generous busy timeout for concurrent SOS bursts."""
     conn = sqlite3.connect(str(DATABASE_PATH), timeout=15.0, check_same_thread=False)

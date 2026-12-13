@@ -3,6 +3,7 @@ uvicorn
 python-multipart
 pytest
 pytest-asyncio
+httpx
 pydantic
 websockets
 cryptography

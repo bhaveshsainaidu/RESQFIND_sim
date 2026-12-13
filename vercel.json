@@ -1,6 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "buildCommand": "npm --prefix frontend install --legacy-peer-deps && npm --prefix frontend run build",
+  "buildCommand": "npm --prefix frontend install --include=dev --legacy-peer-deps && npm --prefix frontend run build",
   "outputDirectory": "frontend/dist",
   "rewrites": [
     {
