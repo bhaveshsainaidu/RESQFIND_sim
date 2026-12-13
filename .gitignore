@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+venv/
+.venv/
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Database journals & runtime logs
+database/*.db
+database/*.db-journal
+database/*.db-wal
+*.log
+.env
+backend/nul
+nul

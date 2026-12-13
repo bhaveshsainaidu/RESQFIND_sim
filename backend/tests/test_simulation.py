@@ -1,0 +1,276 @@
+"""Heavy-duty end-to-end test suite for the 10-Survivor Peer-Mesh RESQFIND Simulator."""
+import sys
+import time
+from pathlib import Path
+
+try:
+    import pytest
+except ImportError:
+    pytest = None
+
+from fastapi.testclient import TestClient
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
+import main  # noqa: E402
+
+
+if pytest:
+    @pytest.fixture
+    def client():
+        with TestClient(main.app) as c:
+            c.post("/api/simulation/reset?scenario_name=kerry_flood")
+            main.simulation_state["config"]["packet_loss_probability"] = 0.0
+            main.simulation_state["config"]["transmission_delay"] = 0.04
+            main.simulation_state["config"]["gps_acquisition_delay"] = 0.08
+            main.simulation_state["config"]["retry_interval"] = 0.1
+            yield c
+
+
+def test_health_and_10_survivor_no_relay_mesh(client):
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["status"] == "healthy"
+    assert data["device_count"] == 10
+    assert data["communication_radius"] == 3000
+    assert data["base_station_online"] is True
+    assert data["encryption"] == "AES-256-GCM"
+
+    devices = client.get("/api/devices").json()["devices"]
+    assert len(devices) == 10
+    assert all(d["type"] == "survivor" for d in devices.values())
+
+
+def test_multihop_peer_survivor_mesh_5km_and_direct(client):
+    r1 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": True}).json()
+    r6 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-06", "force_immediate": True}).json()
+    inc1_id, inc6_id, pkt6_id = r1["incident_id"], r6["incident_id"], r6["packet_id"]
+
+    for _ in range(30):
+        incs = client.get("/api/incidents").json()["incidents"]
+        if (
+            incs[inc1_id]["delivery_state"] == "RECORDED"
+            and incs[inc6_id]["delivery_state"] == "RECORDED"
+            and incs[inc6_id]["gps_status"] == "FIX_ACQUIRED"
+        ):
+            break
+        time.sleep(0.08)
+
+    incs = client.get("/api/incidents").json()["incidents"]
+    assert incs[inc1_id]["hops"] == 1
+    assert incs[inc6_id]["delivery_state"] == "RECORDED"
+    assert incs[inc6_id]["hops"] >= 2
+    assert "SURVIVOR-05" in incs[inc6_id]["route_taken"]
+    assert incs[inc6_id]["gps_status"] == "FIX_ACQUIRED"
+
+    replay = client.post(f"/api/security/verify-replay-test?packet_id={pkt6_id}").json()
+    assert replay["accepted"] is False
+    assert "replay_detected" in replay["reason"]
+
+    assert client.post(f"/api/incidents/{inc6_id}/acknowledge").json()["incident"]["status"] == "ACKNOWLEDGED"
+    assert (
+        client.post(f"/api/incidents/{inc6_id}/assign", json={"rescue_team_id": "RESCUE-01"}).json()["incident"][
+            "status"
+        ]
+        == "RESCUE_ASSIGNED"
+    )
+    assert client.post(f"/api/incidents/{inc6_id}/resolve").json()["incident"]["status"] == "RESOLVED"
+
+
+def test_10_survivor_concurrent_sos_storm(client):
+    # Activate SOS across all 10 survivors back-to-back and verify unique nonces & delivery
+    inc_ids = []
+    for i in range(1, 11):
+        res = client.post(
+            "/api/sos/activate",
+            json={"device_id": f"SURVIVOR-{i:02d}", "force_immediate": True},
+        )
+        assert res.status_code == 200
+        inc_ids.append(res.json()["incident_id"])
+
+    for _ in range(50):
+        incs = client.get("/api/incidents").json()["incidents"]
+        if all(incs[iid]["delivery_state"] == "RECORDED" for iid in inc_ids):
+            break
+        time.sleep(0.1)
+
+    incs = client.get("/api/incidents").json()["incidents"]
+    for iid in inc_ids:
+        assert incs[iid]["delivery_state"] == "RECORDED"
+
+    msgs = client.get("/api/messages").json()["messages"]
+    nonces = {m["payload_nonce"] for m in msgs}
+    assert len(nonces) == len(msgs) == 10
+
+
+def test_tamper_detection_rejected(client):
+    resp = client.post(
+        "/api/sos/activate",
+        json={"device_id": "SURVIVOR-02", "force_immediate": True, "simulate_tamper": True},
+    )
+    assert resp.status_code == 200
+    incident_id = resp.json()["incident_id"]
+
+    for _ in range(25):
+        inc = client.get("/api/incidents").json()["incidents"][incident_id]
+        if inc["status"] == "REJECTED":
+            break
+        time.sleep(0.08)
+
+    assert client.get("/api/incidents").json()["incidents"][incident_id]["status"] == "REJECTED"
+    events = client.get("/api/security-events").json()["events"]
+    assert any(e["event_type"] == "tamper_or_replay_rejected" for e in events)
+
+
+def test_peer_node_off_and_base_outage_buffers_then_recovers(client):
+    client.post("/api/network/base-station-control", json={"is_online": False})
+    sos = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-05", "force_immediate": True}).json()
+    inc_id = sos["incident_id"]
+
+    for _ in range(25):
+        inc = client.get("/api/incidents").json()["incidents"][inc_id]
+        if inc["status"] == "QUEUED" and inc.get("buffered_at_node"):
+            break
+        time.sleep(0.08)
+
+    inc = client.get("/api/incidents").json()["incidents"][inc_id]
+    assert inc["status"] == "QUEUED"
+    assert inc["buffered_at_node"].startswith("SURVIVOR-")
+
+    client.post("/api/network/base-station-control", json={"is_online": True})
+    for _ in range(30):
+        inc = client.get("/api/incidents").json()["incidents"][inc_id]
+        if inc["delivery_state"] == "RECORDED":
+            break
+        time.sleep(0.08)
+
+    assert inc["delivery_state"] == "RECORDED"
+
+
+def test_drag_into_radius_switches_multihop_to_direct(client):
+    # Drag SURVIVOR-06 from 5.1 km into 1.0 km -> hop count becomes 1 direct
+    pos_resp = client.put("/api/devices/SURVIVOR-06/position", json={"x": 600, "y": 800, "z": 0})
+    assert pos_resp.status_code == 200
+
+    sos = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-06", "force_immediate": True}).json()
+    inc_id = sos["incident_id"]
+
+    for _ in range(25):
+        inc = client.get("/api/incidents").json()["incidents"][inc_id]
+        if inc["delivery_state"] == "RECORDED":
+            break
+        time.sleep(0.08)
+
+    inc = client.get("/api/incidents").json()["incidents"][inc_id]
+    assert inc["hops"] == 1
+    assert inc["route_path"] == ["SURVIVOR-06", "GATEWAY-001"]
+
+
+def test_websocket_and_all_scenarios_and_static_dist(client):
+    with client.websocket_connect("/ws") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "state_update"
+        assert msg["device_count"] == 10
+
+    for scen in ("earthquake", "custom", "kerry_flood"):
+        r = client.post(f"/api/scenarios/load?scenario_name={scen}")
+        assert r.status_code == 200
+        assert r.json()["scenario_name"] == scen
+
+    rad = client.post("/api/network/radius", json={"radius_metres": 6500})
+    assert rad.status_code == 200
+    assert rad.json()["communication_radius"] == 6500
+
+    tile_resp = client.get("/api/tiles/12/1940/1344.png")
+    assert tile_resp.status_code == 200
+    assert tile_resp.headers["content-type"] == "image/png"
+    assert tile_resp.content[:4] == b"\x89PNG"
+
+    if main.FRONTEND_DIST.exists():
+        root_resp = client.get("/")
+        assert root_resp.status_code == 200
+        assert "RESQFIND" in root_resp.text
+        img_resp = client.get("/components/teensy41.jpg")
+        assert img_resp.status_code == 200
+
+
+def test_packet_loss_retries_and_delayed_ack(client):
+    # Force 100% loss initially so packet logs packet_loss and queues for retry, then clear loss
+    main.simulation_state["config"]["packet_loss_probability"] = 1.0
+    main.simulation_state["config"]["retry_interval"] = 0.12
+    main.simulation_state["config"]["transmission_delay"] = 0.03
+
+    res = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": True}).json()
+    iid = res["incident_id"]
+    time.sleep(0.1)
+    assert any(e["event_type"] == "packet_loss" for e in client.get("/api/security-events").json()["events"])
+
+    main.simulation_state["config"]["packet_loss_probability"] = 0.0
+    for _ in range(30):
+        inc = client.get("/api/incidents").json()["incidents"][iid]
+        if inc["delivery_state"] == "RECORDED" and inc["acknowledgement_received"] is True:
+            break
+        time.sleep(0.08)
+
+    inc = client.get("/api/incidents").json()["incidents"][iid]
+    assert inc["delivery_state"] == "RECORDED"
+    assert inc["acknowledgement_received"] is True
+
+
+def test_db_write_failure_never_marks_recorded(client):
+    res = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": True}).json()
+    iid = res["incident_id"]
+    pkt_id = res["packet_id"]
+    pkt = main.simulation_state["packets"][pkt_id]
+    dev = next(d for d in main.simulation_state["devices"].values() if d.device_id == "SURVIVOR-01")
+
+    orig_get_db = main.get_db
+    class FailingConn:
+        def cursor(self): return self
+        def execute(self, *a, **kw): raise RuntimeError("simulated disk full")
+        def commit(self): pass
+        def close(self): pass
+
+    try:
+        main.get_db = lambda: FailingConn()
+        import asyncio
+        # Use fresh nonce/seq on packet so verification passes up to DB commit
+        dev.sequence_number += 1
+        ct, nonce, tag = main._encrypt_payload({"device_id": "SURVIVOR-01", "sequence_number": dev.sequence_number}, dev.encrypted_key)
+        pkt.payload_encrypted, pkt.payload_nonce, pkt.payload_auth_tag = ct, nonce, tag
+        asyncio.run(main._handle_gateway_reception(pkt, dev, ["SURVIVOR-01", "GATEWAY-001"], iid))
+    finally:
+        main.get_db = orig_get_db
+
+    inc = client.get("/api/incidents").json()["incidents"][iid]
+    assert inc["delivery_state"] == "RECEIVED_DB_ERROR"
+    assert any(e["event_type"] == "database_write_failure" for e in client.get("/api/security-events").json()["events"])
+
+
+def test_duplicate_sos_prevention_sleep_battery_and_max_retries_fail(client):
+    # Duplicate non-forced SOS raises 400 when already active
+    r1 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": False})
+    assert r1.status_code == 200
+    r2 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": False})
+    assert r2.status_code == 400
+
+    # Sleep mode discharges battery by 1% and wakes on SOS
+    b0 = client.get("/api/devices/SURVIVOR-02").json()["battery"]["percentage"]
+    slp = client.post("/api/network/node-control", json={"node_id": "SURVIVOR-02", "is_powered_on": False, "is_sleeping": True})
+    assert slp.status_code == 200
+    assert slp.json()["status"] == "sleeping"
+    assert client.get("/api/devices/SURVIVOR-02").json()["battery"]["percentage"] == b0 - 1
+
+    # Complete isolation + max_retries=1 -> transitions to FAILED
+    main.simulation_state["config"]["max_retries"] = 1
+    main.simulation_state["config"]["retry_interval"] = 0.05
+    client.post("/api/network/base-station-control", json={"is_online": False})
+    # Move SURVIVOR-03 20km away so no peers exist either
+    client.put("/api/devices/SURVIVOR-03/position", json={"x": 20000, "y": 20000, "z": 0})
+    r3 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-03", "force_immediate": True}).json()
+    for _ in range(20):
+        inc3 = client.get("/api/incidents").json()["incidents"][r3["incident_id"]]
+        if inc3["status"] == "FAILED":
+            break
+        time.sleep(0.05)
+    assert client.get("/api/incidents").json()["incidents"][r3["incident_id"]]["status"] == "FAILED"

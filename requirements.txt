@@ -1,0 +1,9 @@
+fastapi
+uvicorn
+python-multipart
+pytest
+pytest-asyncio
+pydantic
+websockets
+cryptography
+pillow
