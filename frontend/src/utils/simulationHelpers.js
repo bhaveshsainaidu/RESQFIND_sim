@@ -55,6 +55,14 @@ export function shouldApplySnapshot(prevVersion, nextVersion, force = false) {
   return Number(nextVersion) !== Number(prevVersion)
 }
 
+export function isHealthyBackendPayload(payload) {
+  return Boolean(
+    payload &&
+      typeof payload === "object" &&
+      payload.status === "healthy"
+  )
+}
+
 export function isIncidentRouteAnimating(incident, nowSeconds = Date.now() / 1000) {
   if (!incident) return false
   if (incident.status === "RESOLVED" || incident.status === "REJECTED" || incident.status === "FAILED") {

@@ -13,62 +13,113 @@ import {
   setScenarioId,
   setSecurityEvents,
 } from "../store/slices/simulationSlice"
-import { shouldApplySnapshot } from "../utils/simulationHelpers"
+import {
+  isHealthyBackendPayload,
+  shouldApplySnapshot,
+} from "../utils/simulationHelpers"
 
-const API_BASE = import.meta.env.VITE_API_BASE || "/api"
+const API_BASE = (import.meta.env.VITE_API_BASE || "/api").replace(/\/+$/, "")
 const API_KEY = import.meta.env.VITE_API_KEY || ""
 const WS_URL =
   import.meta.env.VITE_WS_URL ||
   `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`
 
 let lastSyncedVersion = null
+let wsSupportedByServer = null
 
 function authHeaders(extra = {}) {
   return API_KEY ? { ...extra, "X-API-Key": API_KEY } : extra
 }
 
-export async function syncSimulationState(dispatch, force = false) {
+async function fetchJsonWithTimeout(url, options = {}, timeoutMs = 8000) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const snapResp = await fetch(`${API_BASE}/simulation/snapshot`)
-    if (!snapResp.ok) {
-      let detail = `HTTP ${snapResp.status}`
-      try {
-        const errBody = await snapResp.json()
-        if (errBody?.detail) detail = `${detail}: ${errBody.detail}`
-      } catch {
-        // Ignore non-JSON error bodies (e.g. HTML 404/502)
+    const resp = await fetch(url, { ...options, signal: controller.signal })
+    const contentType = resp.headers?.get?.("content-type") || ""
+    if (!contentType.includes("application/json")) {
+      return {
+        ok: false,
+        status: resp.status,
+        data: null,
+        error: `HTTP ${resp.status}: expected JSON backend response, received ${contentType || "non-JSON"}`,
       }
-      dispatch(setBackendError(detail))
-      dispatch(setBackendConnected(false))
-      return false
     }
-    const snap = await snapResp.json()
-    dispatch(setBackendConnected(true))
-
-    if (!shouldApplySnapshot(lastSyncedVersion, snap.version, force)) {
-      return true
+    const data = await resp.json()
+    if (!resp.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        data,
+        error: data?.detail ? `HTTP ${resp.status}: ${data.detail}` : `HTTP ${resp.status}`,
+      }
     }
-    lastSyncedVersion = snap.version ?? Date.now()
-
-    dispatch(setClock(snap.simulation_clock ?? 0))
-    if (snap.communication_radius) {
-      dispatch(setCommunicationRadius(snap.communication_radius))
-    }
-    if (snap.scenario_id) {
-      dispatch(setScenarioId(snap.scenario_id))
-    }
-
-    dispatch(setDevices({ devices: snap.devices || {}, base_station: snap.base_station }))
-    dispatch(setLinks({ links: snap.links || {} }))
-    dispatch(setIncidents({ incidents: snap.incidents || {} }))
-    dispatch(setMessages(snap.messages || []))
-    dispatch(setSecurityEvents(snap.security_events || []))
-    return true
+    return { ok: true, status: resp.status, data, error: null }
   } catch (err) {
-    dispatch(setBackendError(err?.message || "Network error reaching /api/simulation/snapshot"))
+    const isAbort = err?.name === "AbortError"
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: isAbort ? `Request timeout after ${timeoutMs}ms` : err?.message || "Network error",
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export async function checkBackendHealth(dispatch = null) {
+  const res = await fetchJsonWithTimeout(`${API_BASE}/health`, {}, 8000)
+  const healthy = res.ok && isHealthyBackendPayload(res.data)
+  if (healthy && typeof res.data.websocket_supported === "boolean") {
+    wsSupportedByServer = res.data.websocket_supported
+  }
+  if (dispatch) {
+    if (healthy) {
+      dispatch(setBackendConnected(true))
+    } else {
+      dispatch(setBackendError(res.error || "Unhealthy response from /api/health"))
+      dispatch(setBackendConnected(false))
+    }
+  }
+  return { healthy, data: res.data, error: res.error }
+}
+
+export async function syncSimulationState(dispatch, force = false) {
+  const res = await fetchJsonWithTimeout(`${API_BASE}/simulation/snapshot`, {}, 8000)
+  if (!res.ok || !isHealthyBackendPayload(res.data)) {
+    dispatch(
+      setBackendError(res.error || "Invalid or unhealthy payload from /api/simulation/snapshot")
+    )
     dispatch(setBackendConnected(false))
     return false
   }
+
+  const snap = res.data
+  if (typeof snap.websocket_supported === "boolean") {
+    wsSupportedByServer = snap.websocket_supported
+  }
+  dispatch(setBackendConnected(true))
+
+  if (!shouldApplySnapshot(lastSyncedVersion, snap.version, force)) {
+    return true
+  }
+  lastSyncedVersion = snap.version ?? Date.now()
+
+  dispatch(setClock(snap.simulation_clock ?? 0))
+  if (snap.communication_radius) {
+    dispatch(setCommunicationRadius(snap.communication_radius))
+  }
+  if (snap.scenario_id) {
+    dispatch(setScenarioId(snap.scenario_id))
+  }
+
+  dispatch(setDevices({ devices: snap.devices || {}, base_station: snap.base_station }))
+  dispatch(setLinks({ links: snap.links || {} }))
+  dispatch(setIncidents({ incidents: snap.incidents || {} }))
+  dispatch(setMessages(snap.messages || []))
+  dispatch(setSecurityEvents(snap.security_events || []))
+  return true
 }
 
 export const useSimulationUpdates = () => {
@@ -84,20 +135,6 @@ export const useSimulationUpdates = () => {
     let wsDisabled = false
     let wsOpen = false
 
-    const refresh = async (force = false) => {
-      if (!active || inFlight) return
-      if (!force && typeof document !== "undefined" && document.visibilityState === "hidden") {
-        return
-      }
-      inFlight = true
-      try {
-        const ok = await syncSimulationState(dispatch, force)
-        if (ok && active) setLastUpdate(Date.now())
-      } finally {
-        inFlight = false
-      }
-    }
-
     const schedulePoll = () => {
       if (pollTimer) clearInterval(pollTimer)
       // Use slow 5s heartbeat when WebSocket pushes are live; 2s fallback otherwise
@@ -106,7 +143,7 @@ export const useSimulationUpdates = () => {
     }
 
     const connectWs = () => {
-      if (!active || wsDisabled) return
+      if (!active || wsDisabled || ws || wsSupportedByServer === false) return
       try {
         ws = new WebSocket(WS_URL)
         ws.onopen = () => {
@@ -121,18 +158,43 @@ export const useSimulationUpdates = () => {
           wsDisabled = true // Serverless hosts without WS fall back to single-snapshot polling
           schedulePoll()
           ws?.close()
+          ws = null
         }
         ws.onclose = () => {
           wsOpen = false
+          ws = null
           schedulePoll()
-          if (active && !wsDisabled) {
+          if (active && !wsDisabled && wsSupportedByServer !== false) {
             reconnectTimer = setTimeout(connectWs, 3500)
           }
         }
       } catch {
         wsDisabled = true
         wsOpen = false
+        ws = null
         schedulePoll()
+      }
+    }
+
+    const refresh = async (force = false) => {
+      if (!active || inFlight) return
+      if (!force && typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return
+      }
+      inFlight = true
+      try {
+        if (force && wsSupportedByServer === null) {
+          await checkBackendHealth(dispatch)
+        }
+        const ok = await syncSimulationState(dispatch, force)
+        if (ok && active) {
+          setLastUpdate(Date.now())
+          if (wsSupportedByServer !== false && !ws && !wsDisabled) {
+            connectWs()
+          }
+        }
+      } finally {
+        inFlight = false
       }
     }
 
@@ -144,7 +206,6 @@ export const useSimulationUpdates = () => {
 
     refresh(true)
     schedulePoll()
-    connectWs()
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", handleVisibility)
     }

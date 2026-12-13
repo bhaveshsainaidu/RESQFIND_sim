@@ -2407,6 +2407,7 @@ async def health_check():
         "communication_radius": simulation_state["config"]["communication_radius"],
         "scenario_id": simulation_state["scenario_id"],
         "base_station_online": bool(bs and bs.is_online),
+        "websocket_supported": not IS_SERVERLESS,
         "encryption": "AES-256-GCM",
     }
 
@@ -2424,6 +2425,7 @@ async def simulation_snapshot():
         "communication_radius": simulation_state["config"]["communication_radius"],
         "scenario_id": simulation_state["scenario_id"],
         "base_station_online": bool(bs and bs.is_online),
+        "websocket_supported": not IS_SERVERLESS,
         "encryption": "AES-256-GCM",
         "devices": dev_payload["devices"],
         "base_station": dev_payload["base_station"],

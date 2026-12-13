@@ -8,6 +8,7 @@ import {
   distMetres,
   escapeHtml,
   haversineDistance,
+  isHealthyBackendPayload,
   isIncidentRouteAnimating,
   latLonToPos,
   posToLatLon,
@@ -103,4 +104,17 @@ test("all 7 hardware photographs referenced by 3D models exist locally", () => {
     const p = path.join(FRONTEND_DIR, "public/components", name)
     assert.equal(fs.existsSync(p), true, `Missing component photo: ${name}`)
   }
+})
+
+test("health payload validation rejects HTML/error responses and requires healthy status", () => {
+  assert.equal(isHealthyBackendPayload({ status: "healthy" }), true)
+  assert.equal(isHealthyBackendPayload({ status: "error" }), false)
+  assert.equal(isHealthyBackendPayload(null), false)
+  assert.equal(isHealthyBackendPayload("<html>index</html>"), false)
+})
+
+test("Vercel api/index.py supports standalone import without package context", () => {
+  const apiIndex = fs.readFileSync(path.resolve(FRONTEND_DIR, "../api/index.py"), "utf8")
+  assert.match(apiIndex, /importlib\.import_module/)
+  assert.match(apiIndex, /_engine/)
 })
