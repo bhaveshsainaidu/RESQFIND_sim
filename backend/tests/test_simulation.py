@@ -342,3 +342,26 @@ def test_reverse_ack_blocked_and_continuous_radio_battery_drain(client):
     asyncio.run(main._send_acknowledgement_back(pkt6, dev6, ["SURVIVOR-06", "SURVIVOR-05", "GATEWAY-001"], iid6))
     assert client.get("/api/incidents").json()["incidents"][iid6]["acknowledgement_received"] is False
     assert any(e["event_type"] == "ack_return_blocked" for e in client.get("/api/security-events").json()["events"])
+
+
+def test_vercel_asgi_path_normalization_variants(client):
+    # 1. Explicit rewrite destination with __api_path query param
+    r1 = client.get("/api/index.py?__api_path=health")
+    assert r1.status_code == 200 and r1.json()["status"] == "healthy"
+
+    # 2. Preserves real query params while stripping __api_path
+    r2 = client.post("/api/index.py?__api_path=scenarios/load&scenario_name=earthquake")
+    assert r2.status_code == 200 and r2.json()["scenario_name"] == "earthquake"
+
+    # 3. Prefix-stripped path (/health & /simulation/snapshot without /api)
+    r3 = client.get("/health")
+    assert r3.status_code == 200 and r3.json()["status"] == "healthy"
+    r4 = client.get("/simulation/snapshot")
+    assert r4.status_code == 200 and len(r4.json()["devices"]) == 10
+
+    # 4. Header-based rewrite recovery when path becomes /api/index.py
+    r5 = client.get("/api/index.py", headers={"x-forwarded-uri": "/api/simulation/snapshot"})
+    assert r5.status_code == 200 and len(r5.json()["devices"]) == 10
+
+    r6 = client.get("/api/index.py", headers={"x-now-route-matches": "1=health"})
+    assert r6.status_code == 200 and r6.json()["status"] == "healthy"

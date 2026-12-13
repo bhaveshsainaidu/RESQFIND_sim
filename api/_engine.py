@@ -23,6 +23,7 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import parse_qsl, unquote, urlencode
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
@@ -139,6 +140,104 @@ async def _cold_start_guard(request: Request, call_next):
 
     await ensure_initialized()
     return await call_next(request)
+
+
+class _VercelPathBridgeMiddleware:
+    """
+    Pure-ASGI outer scope normalizer for Vercel serverless rewrites/mounts.
+
+    Handles all three ways Vercel forwards API calls into api/index.py:
+      1) Standard full path (/api/health) — path not in placeholder set
+      2) Explicit capture pass-through (/api/index.py?__api_path=health)
+      3) Prefix-stripped or header-annotated invocations (/health, x-forwarded-uri, x-now-route-matches)
+      4) Vercel destination-path-only (scope path = /api/index.py without __api_path)
+    """
+
+    _PLACEHOLDER_PATHS = {"/api/index.py", "/api/index", "/index.py", "/api", "/api/", "/", ""}
+    _PASSTHROUGH_PREFIXES = ("/api/", "/assets/", "/components/")
+    _ROOT_DOCS = {"/", "/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+
+        orig_path = scope.get("path", "") or "/"
+        qs_bytes = scope.get("query_string", b"") or b""
+        pairs = parse_qsl(qs_bytes.decode("latin1"), keep_blank_values=True)
+
+        captured_api_path = None
+        cleaned_pairs = []
+        for k, v in pairs:
+            if k == "__api_path":
+                captured_api_path = unquote(v).strip("/")
+            else:
+                cleaned_pairs.append((k, v))
+
+        resolved_path = orig_path
+
+        # Branch 1: __api_path present in query string — use it to reconstruct /api/subpath
+        if captured_api_path is not None and captured_api_path not in ("index.py", "index", "$1"):
+            resolved_path = f"/api/{captured_api_path}" if captured_api_path else "/api"
+
+        # Branch 2: orig_path is a placeholder (e.g., Vercel set scope path to /api/index.py)
+        #   and __api_path was not actionable — try headers as fallback
+        elif orig_path in self._PLACEHOLDER_PATHS:
+            headers = {
+                k.decode("latin1").lower(): v.decode("latin1")
+                for k, v in (scope.get("headers") or [])
+            }
+
+            # Header fallbacks in order of reliability
+            header_source = None
+            for hname in ("x-vercel-original-url", "x-forwarded-uri", "x-original-uri", "x-rewrite-url", "x-invoke-path"):
+                hval = headers.get(hname, "").split("?", 1)[0].strip()
+                if hval and hval not in self._PLACEHOLDER_PATHS:
+                    header_source = hval
+                    break
+
+            # If no header fallback, try x-now-route-matches query parameter
+            if header_source is None:
+                route_matches = headers.get("x-now-route-matches", "")
+                if route_matches:
+                    for mk, mv in parse_qsl(route_matches, keep_blank_values=True):
+                        if mk in ("1", "path", "0") and mv and mv not in ("index.py", "index"):
+                            clean_mv = unquote(mv).lstrip("/")
+                            header_source = clean_mv if clean_mv.startswith("api/") else f"/api/{clean_mv}"
+                            if not header_source.startswith("/"):
+                                header_source = f"/{header_source}"
+
+            # Use header source to reconstruct the path
+            if header_source is not None:
+                resolved_path = header_source
+
+        # Branch 3: Neither __api_path nor headers — resolved_path stays as orig_path
+        else:
+            resolved_path = orig_path
+
+        # Universal prepend for prefix-stripped HTTP paths (never touch WebSocket /ws)
+        if (
+            scope.get("type") == "http"
+            and resolved_path not in self._ROOT_DOCS
+            and not resolved_path.startswith(self._PASSTHROUGH_PREFIXES)
+            and resolved_path != "/api"
+        ):
+            resolved_path = f"/api{resolved_path}" if resolved_path.startswith("/") else f"/api/{resolved_path}"
+
+        new_qs = urlencode(cleaned_pairs).encode("latin1")
+        if resolved_path != orig_path or new_qs != qs_bytes or scope.get("root_path"):
+            scope = dict(scope)
+            scope["path"] = resolved_path
+            scope["raw_path"] = resolved_path.encode("utf-8")
+            scope["root_path"] = ""
+            scope["query_string"] = new_qs
+
+        return await self.app(scope, receive, send)
+
+
+app.add_middleware(_VercelPathBridgeMiddleware)
 
 
 def get_db():
