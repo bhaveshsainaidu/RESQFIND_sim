@@ -58,6 +58,11 @@ const ModeNavigator = () => {
           <span>{simulation.encryption}</span>
         </span>
         <span
+          title={
+            simulation.backend_connected
+              ? "FastAPI + AES-256-GCM simulation backend connected"
+              : simulation.backend_error || "Waiting for /api/simulation/snapshot"
+          }
           className={`flex items-center gap-1 px-2 py-1 rounded border font-mono text-[11px] ${
             simulation.backend_connected
               ? "border-green-300 text-green-800 bg-green-50"

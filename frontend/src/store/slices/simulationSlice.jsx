@@ -10,6 +10,7 @@ const initialState = {
   communication_radius: 3000,
   scenario_id: "kerry_flood",
   backend_connected: false,
+  backend_error: null,
   encryption: "AES-256-GCM",
   security_events: [],
   messages: [],
@@ -42,6 +43,12 @@ export const simulationSlice = createSlice({
     },
     setBackendConnected: (state, action) => {
       state.backend_connected = action.payload
+      if (action.payload) {
+        state.backend_error = null
+      }
+    },
+    setBackendError: (state, action) => {
+      state.backend_error = action.payload || null
     },
     setSecurityEvents: (state, action) => {
       state.security_events = action.payload || []
@@ -67,6 +74,7 @@ export const {
   setCommunicationRadius,
   setScenarioId,
   setBackendConnected,
+  setBackendError,
   setSecurityEvents,
   setMessages,
   reset,

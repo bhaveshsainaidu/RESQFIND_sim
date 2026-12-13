@@ -6,6 +6,7 @@ import { setLinks } from "../store/slices/linksSlice"
 import { setIncidents } from "../store/slices/incidentsSlice"
 import {
   setBackendConnected,
+  setBackendError,
   setClock,
   setCommunicationRadius,
   setMessages,
@@ -30,6 +31,14 @@ export async function syncSimulationState(dispatch, force = false) {
   try {
     const snapResp = await fetch(`${API_BASE}/simulation/snapshot`)
     if (!snapResp.ok) {
+      let detail = `HTTP ${snapResp.status}`
+      try {
+        const errBody = await snapResp.json()
+        if (errBody?.detail) detail = `${detail}: ${errBody.detail}`
+      } catch {
+        // Ignore non-JSON error bodies (e.g. HTML 404/502)
+      }
+      dispatch(setBackendError(detail))
       dispatch(setBackendConnected(false))
       return false
     }
@@ -55,7 +64,8 @@ export async function syncSimulationState(dispatch, force = false) {
     dispatch(setMessages(snap.messages || []))
     dispatch(setSecurityEvents(snap.security_events || []))
     return true
-  } catch {
+  } catch (err) {
+    dispatch(setBackendError(err?.message || "Network error reaching /api/simulation/snapshot"))
     dispatch(setBackendConnected(false))
     return false
   }

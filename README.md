@@ -56,15 +56,17 @@ All three tabs share one live Redux + FastAPI backend simulation state:
 
 ```text
 RESQFIND_sim/
-├── .github/
-│   └── workflows/ci.yml                 # Automated CI (pytest + npm test + Vite build)
 ├── api/
-│   └── index.py                           # Vercel serverless FastAPI entrypoint
+│   ├── __init__.py
+│   ├── _engine.py                         # Unified FastAPI engine, DigiMesh router, AES-256-GCM, SQLite, PNG tile fallback
+│   └── index.py                           # Vercel serverless entrypoint (imports ._engine cleanly with diagnostic fallback)
 ├── backend/
+│   ├── __init__.py
 │   ├── app/
-│   │   └── main.py                        # FastAPI server, Dijkstra peer-mesh engine, AES-256-GCM, SQLite, tile generator, SPA mount
+│   │   ├── __init__.py
+│   │   └── main.py                        # Local/Render uvicorn & CLI entrypoint re-exporting api._engine
 │   └── tests/
-│       └── test_simulation.py             # 7-suite end-to-end backend & security test battery
+│       └── test_simulation.py             # 13-test end-to-end backend & security test battery
 ├── database/
 │   └── .gitkeep                           # Holds local resqfind.db at runtime (gitignored)
 ├── frontend/

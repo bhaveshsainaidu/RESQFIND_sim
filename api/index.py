@@ -1,8 +1,23 @@
 """Vercel Serverless ASGI entrypoint for the RESQFIND FastAPI backend."""
-import sys
-from pathlib import Path
+import traceback
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT_DIR / "backend" / "app"))
+try:
+    from ._engine import app
+except Exception as exc:  # pragma: no cover - diagnostic fallback for cloud cold-starts
+    from fastapi import FastAPI
+    from fastapi.responses import JSONResponse
 
-from main import app  # noqa: E402, F401
+    _err = str(exc)
+    _tb = traceback.format_exc()
+    app = FastAPI()
+
+    @app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"])
+    async def _startup_diagnostic(full_path: str = ""):
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "error",
+                "detail": f"Backend import failed: {_err}",
+                "trace": _tb,
+            },
+        )
