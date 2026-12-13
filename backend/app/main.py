@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, ImageDraw
 from pydantic import AliasChoices, BaseModel, Field
@@ -57,13 +57,22 @@ app = FastAPI(
     version="0.1.0",
 )
 
+_raw_origins = os.getenv(
+    "CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
+)
+ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization", "X-API-Key"],
 )
+
+RESQFIND_API_KEY = os.getenv("RESQFIND_API_KEY", "").strip()
+STATE_LOCK = asyncio.Lock()
 
 # ---------------------------------------------------------------------------
 # SQLite database setup (supports writable local path + /tmp fallback on Vercel)
@@ -89,16 +98,30 @@ else:
 
 
 async def ensure_initialized():
-    """Ensure simulation topology is populated even in serverless cold starts."""
-    if simulation_state["base_station"] is None:
-        simulation_state["base_station"] = BaseStation()
-    if not simulation_state["devices"]:
-        await _apply_scenario(simulation_state.get("scenario_id") or "kerry_flood")
+    """Ensure simulation topology & persisted DB incidents are populated on cold starts."""
+    async with STATE_LOCK:
+        if simulation_state["base_station"] is None:
+            simulation_state["base_station"] = BaseStation()
+        if not simulation_state["devices"]:
+            await _apply_scenario(
+                simulation_state.get("scenario_id") or "kerry_flood",
+                clear_incidents=False,
+            )
+            _restore_persisted_incidents_from_db()
 
 
 @app.middleware("http")
-async def _cold_start_guard(request, call_next):
-    """Guarantee simulation topology exists on any cold-started serverless route."""
+async def _cold_start_guard(request: Request, call_next):
+    """Guarantee simulation topology exists on cold start and enforce optional write key."""
+    if RESQFIND_API_KEY and request.method in ("POST", "PUT", "DELETE") and request.url.path.startswith("/api/"):
+        supplied = request.headers.get("X-API-Key", "").strip()
+        if not supplied:
+            auth = request.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                supplied = auth[7:].strip()
+        if supplied != RESQFIND_API_KEY:
+            return JSONResponse(status_code=401, content={"detail": "Invalid or missing API key"})
+
     await ensure_initialized()
     return await call_next(request)
 
@@ -177,10 +200,16 @@ def init_db():
             acknowledged_time REAL,
             recorded_time REAL,
             acknowledgement_received INTEGER NOT NULL DEFAULT 0,
+            rescue_team_id TEXT,
             created_at REAL NOT NULL DEFAULT (strftime('%s', 'now'))
         )
         """
     )
+    # Safe column migration for existing SQLite databases
+    cur.execute("PRAGMA table_info(incidents)")
+    existing_cols = {row[1] for row in cur.fetchall()}
+    if "rescue_team_id" not in existing_cols:
+        cur.execute("ALTER TABLE incidents ADD COLUMN rescue_team_id TEXT")
 
     # Message packets
     cur.execute(
@@ -428,10 +457,149 @@ simulation_state = {
     "used_nonces": set(),  # set of (device_id, nonce_hex) for replay checks
     "scenario_id": "kerry_flood",
     "clock": 0.0,
+    "version": 1,
+    "tx_counters": {},
     "simulation_running": False,
     "web_connections": set(),  # WebSocket connections
     "config": DEFAULT_SIMULATION_CONFIG.copy(),
 }
+
+
+def _dump(model: Any) -> Dict[str, Any]:
+    """Serialize Pydantic v1/v2 model cleanly without deprecation warnings."""
+    return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
+def _bump_version() -> int:
+    simulation_state["version"] = int(simulation_state.get("version", 0)) + 1
+    return simulation_state["version"]
+
+
+def _consume_radio_battery(device_id: str, force_step: bool = False):
+    """Apply continuous XBee radio TX/RX energy consumption for active nodes."""
+    dev = next((d for d in simulation_state["devices"].values() if d.device_id == device_id), None)
+    if not dev:
+        return
+    counters = simulation_state.setdefault("tx_counters", {})
+    counters[device_id] = counters.get(device_id, 0) + 1
+    if force_step or counters[device_id] % 2 == 0:
+        dev.battery.percentage = max(1, dev.battery.percentage - 1)
+
+
+def _restore_persisted_incidents_from_db():
+    """Recover recorded/active incidents from SQLite into memory after cold start."""
+    if simulation_state["incidents"]:
+        return
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM incidents ORDER BY activation_time ASC")
+        for row in cur.fetchall():
+            inc_id = row["id"]
+            route_str = row["route_taken"] or ""
+            route_path = [p.strip() for p in route_str.split("->") if p.strip()] if "->" in route_str else []
+            simulation_state["incidents"][inc_id] = {
+                "id": inc_id,
+                "incident_id": row["incident_id"],
+                "device_id": row["device_id"],
+                "base_station_id": row["base_station_id"],
+                "status": row["status"],
+                "delivery_state": "RECORDED" if row["recorded_time"] else row["status"],
+                "latitude": row["latitude"] or 0.0,
+                "longitude": row["longitude"] or 0.0,
+                "coordinates": [row["latitude"] or 0.0, row["longitude"] or 0.0],
+                "gps_status": row["gps_status"],
+                "battery_percentage_at_incident": row["battery_percentage_at_incident"],
+                "message_id": row["message_id"],
+                "packet_id": row["message_id"],
+                "sequence_number": row["sequence_number"],
+                "route_taken": route_str or None,
+                "route_path": route_path,
+                "active_hop_from": None,
+                "active_hop_to": None,
+                "buffered_at_node": None,
+                "retry_count": 0,
+                "hops": row["hops"] or 0,
+                "activation_time": row["activation_time"],
+                "acknowledged_time": row["acknowledged_time"],
+                "recorded_time": row["recorded_time"],
+                "acknowledgement_received": bool(row["acknowledgement_received"]),
+                "rescue_team_id": row["rescue_team_id"] if "rescue_team_id" in row.keys() else None,
+                "encryption": "AES-256-GCM",
+                "auth_tag": row["authentication_tag"],
+            }
+            if row["sequence_number"]:
+                prev = simulation_state["seen_sequences"].get(row["device_id"], 0)
+                simulation_state["seen_sequences"][row["device_id"]] = max(prev, int(row["sequence_number"]))
+        cur.execute("SELECT device_id, payload_nonce FROM messages WHERE payload_nonce IS NOT NULL")
+        for mrow in cur.fetchall():
+            simulation_state["used_nonces"].add((mrow["device_id"], mrow["payload_nonce"]))
+        for dev in simulation_state["devices"].values():
+            seen = simulation_state["seen_sequences"].get(dev.device_id, 0)
+            if seen > dev.sequence_number:
+                dev.sequence_number = seen
+        conn.close()
+    except Exception:
+        pass
+
+
+def _serialize_devices() -> Dict[str, Any]:
+    return {
+        "devices": {
+            did: {
+                "id": did,
+                "device_id": dev.device_id,
+                "type": dev.type,
+                "status": dev.status,
+                "battery": _dump(dev.battery),
+                "position": _dump(dev.position),
+                "is_sending_sos": dev.is_sending_sos,
+                "gps_fix": _dump(dev.gps_fix) if dev.gps_fix else None,
+                "last_sos_time": dev.last_sos_time,
+                "sos_queue_length": len(dev.sos_queue),
+            }
+            for did, dev in simulation_state["devices"].items()
+        },
+        "base_station": _dump(simulation_state["base_station"]) if simulation_state["base_station"] else None,
+    }
+
+
+def _serialize_links() -> Dict[str, Any]:
+    return {
+        lid: {
+            "id": lid,
+            "sender_id": link.sender_id,
+            "receiver_id": link.receiver_id,
+            "distance": link.distance,
+            "range": link.range,
+            "quality": link.quality,
+            "available": link.available,
+            "status": link.status,
+        }
+        for lid, link in simulation_state["links"].items()
+    }
+
+
+def _serialize_messages() -> List[Dict[str, Any]]:
+    return [
+        {
+            "id": pkt.id,
+            "message_id": pkt.message_id,
+            "sender_id": pkt.sender_id,
+            "recipient_id": pkt.recipient_id,
+            "status": pkt.status,
+            "hop_count": pkt.hop_count,
+            "active_hop_from": pkt.active_hop_from,
+            "active_hop_to": pkt.active_hop_to,
+            "route_path": pkt.route_path,
+            "buffered_at_node": pkt.buffered_at_node,
+            "retry_count": pkt.retry_count,
+            "payload_nonce": pkt.payload_nonce,
+            "payload_auth_tag": pkt.payload_auth_tag,
+            "lost": pkt.lost,
+        }
+        for pkt in simulation_state["packets"].values()
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -536,24 +704,28 @@ def find_routing_path(
 
 
 class DevicePositionUpdate(BaseModel):
-    device_id: Optional[str] = None
-    x: float
-    y: float
-    z: float = 0.0
+    device_id: Optional[str] = Field(default=None, max_length=64)
+    x: float = Field(ge=-50000.0, le=50000.0)
+    y: float = Field(ge=-50000.0, le=50000.0)
+    z: float = Field(default=0.0, ge=-5000.0, le=5000.0)
 
 
 class SOSActivation(BaseModel):
-    device_id: str = Field(validation_alias=AliasChoices("device_id", "deviceId"))
+    device_id: str = Field(
+        min_length=1,
+        max_length=64,
+        validation_alias=AliasChoices("device_id", "deviceId"),
+    )
     force_immediate: bool = True  # Allow seamless concurrent/repeat SOS triggers in demo
     simulate_tamper: bool = False
 
 
 class IncidentAssignRequest(BaseModel):
-    rescue_team_id: str = "RESCUE-ALPHA"
+    rescue_team_id: str = Field(default="RESCUE-ALPHA", min_length=1, max_length=48)
 
 
 class NodePowerState(BaseModel):
-    node_id: str
+    node_id: str = Field(min_length=1, max_length=64)
     is_powered_on: bool
     is_sleeping: bool = False
 
@@ -563,7 +735,7 @@ class BaseStationControl(BaseModel):
 
 
 class CommunicationRadiusUpdate(BaseModel):
-    radius_metres: float
+    radius_metres: float = Field(ge=100.0, le=50000.0)
     apply_to_all: bool = True
 
 
@@ -692,24 +864,7 @@ async def create_device(device_data: Dict[str, Any]):
 async def list_devices():
     """List all simulation devices."""
     await ensure_initialized()
-    return {
-        "devices": {
-            did: {
-                "id": did,
-                "device_id": dev.device_id,
-                "type": dev.type,
-                "status": dev.status,
-                "battery": dev.battery.dict(),
-                "position": dev.position.dict(),
-                "is_sending_sos": dev.is_sending_sos,
-                "gps_fix": dev.gps_fix.dict() if dev.gps_fix else None,
-                "last_sos_time": dev.last_sos_time,
-                "sos_queue_length": len(dev.sos_queue),
-            }
-            for did, dev in simulation_state["devices"].items()
-        },
-        "base_station": simulation_state["base_station"].dict() if simulation_state["base_station"] else None,
-    }
+    return _serialize_devices()
 
 
 @app.get("/api/devices/{device_id}")
@@ -722,10 +877,10 @@ async def get_device(device_id: str):
                 "device_id": dev.device_id,
                 "type": dev.type,
                 "status": dev.status,
-                "battery": dev.battery.dict(),
-                "position": dev.position.dict(),
+                "battery": _dump(dev.battery),
+                "position": _dump(dev.position),
                 "is_sending_sos": dev.is_sending_sos,
-                "gps_fix": dev.gps_fix.dict() if dev.gps_fix else None,
+                "gps_fix": _dump(dev.gps_fix) if dev.gps_fix else None,
                 "last_sos_time": dev.last_sos_time,
             }
     raise HTTPException(status_code=404, detail=f"Device {device_id} not found")
@@ -737,26 +892,28 @@ async def update_device_position(
 ):
     """Update a device's position and recalculate mesh links."""
     await ensure_initialized()
-    for did, dev in simulation_state["devices"].items():
-        if dev.device_id == device_id or did == device_id:
-            dev.position = Position3D(x=position.x, y=position.y, z=position.z)
-            dev.last_seen = time.time()
-            if dev.gps_fix and dev.gps_fix.status == "FIX_ACQUIRED":
-                lat, lon = position_to_latlon(dev.position)
-                dev.gps_fix.latitude = lat
-                dev.gps_fix.longitude = lon
-            conn = get_db()
-            cur = conn.cursor()
-            cur.execute(
-                """
-                UPDATE devices SET position_x = ?, position_y = ?, position_z = ?, last_seen = ? WHERE id = ?
-                """,
-                (position.x, position.y, position.z, time.time(), did),
-            )
-            conn.commit()
-            conn.close()
-            await _recalculate_all_links()
-            return {"success": True, "device_id": dev.device_id, "new_position": dev.position.dict()}
+    async with STATE_LOCK:
+        for did, dev in simulation_state["devices"].items():
+            if dev.device_id == device_id or did == device_id:
+                dev.position = Position3D(x=position.x, y=position.y, z=position.z)
+                dev.last_seen = time.time()
+                if dev.gps_fix and dev.gps_fix.status == "FIX_ACQUIRED":
+                    lat, lon = position_to_latlon(dev.position)
+                    dev.gps_fix.latitude = lat
+                    dev.gps_fix.longitude = lon
+                conn = get_db()
+                cur = conn.cursor()
+                cur.execute(
+                    """
+                    UPDATE devices SET position_x = ?, position_y = ?, position_z = ?, last_seen = ? WHERE id = ?
+                    """,
+                    (position.x, position.y, position.z, time.time(), did),
+                )
+                conn.commit()
+                conn.close()
+                await _recalculate_all_links()
+                await _flush_queued_packets()
+                return {"success": True, "device_id": dev.device_id, "new_position": _dump(dev.position)}
     raise HTTPException(status_code=404, detail=f"Device {device_id} not found")
 
 
@@ -1040,6 +1197,7 @@ async def activate_sos(sos: SOSActivation):
         longitude=longitude,
         status=gps_status,
     )
+    _consume_radio_battery(device.device_id, force_step=True)
 
     if IS_SERVERLESS:
         simulation_state["config"]["transmission_delay"] = 0.02
@@ -1141,21 +1299,7 @@ async def create_link(link_data: Dict[str, Any]):
 async def list_links():
     """List all radio links."""
     await ensure_initialized()
-    return {
-        "links": {
-            lid: {
-                "id": lid,
-                "sender_id": link.sender_id,
-                "receiver_id": link.receiver_id,
-                "distance": link.distance,
-                "range": link.range,
-                "quality": link.quality,
-                "available": link.available,
-                "status": link.status,
-            }
-            for lid, link in simulation_state["links"].items()
-        }
-    }
+    return {"links": _serialize_links()}
 
 
 # ---------------------------------------------------------------------------
@@ -1223,10 +1367,18 @@ SCENARIOS = {
 }
 
 
-async def _apply_scenario(scenario_name: str) -> dict:
+async def _apply_scenario(scenario_name: str, clear_incidents: bool = True) -> dict:
     """Reset simulation topology to the selected scenario and recalculate links."""
     scenario = SCENARIOS.get(scenario_name, SCENARIOS["kerry_flood"])
     simulation_state["scenario_id"] = scenario_name
+
+    if clear_incidents:
+        simulation_state["packets"] = {}
+        simulation_state["incidents"] = {}
+        simulation_state["security_events"] = []
+        simulation_state["seen_sequences"] = {}
+        simulation_state["used_nonces"] = set()
+        simulation_state["tx_counters"] = {}
 
     if simulation_state["base_station"] is None:
         simulation_state["base_station"] = BaseStation()
@@ -1243,6 +1395,11 @@ async def _apply_scenario(scenario_name: str) -> dict:
     cur = conn.cursor()
     cur.execute("DELETE FROM devices")
     cur.execute("DELETE FROM relay_nodes")
+    if clear_incidents:
+        cur.execute("DELETE FROM incidents")
+        cur.execute("DELETE FROM messages")
+        cur.execute("DELETE FROM security_events")
+        cur.execute("DELETE FROM incident_acknowledgements")
 
     for spec in scenario.get("survivor_positions", []):
         pos = Position3D(x=float(spec["x"]), y=float(spec["y"]), z=float(spec.get("z", 0)))
@@ -1471,6 +1628,8 @@ async def _execute_route_hops(
         packet.active_hop_from = current_node
         packet.active_hop_to = next_node
         packet.mark_relayed(current_hop + 1)
+        if current_node != device.device_id:
+            _consume_radio_battery(current_node)
         if incident_id in simulation_state["incidents"]:
             inc = simulation_state["incidents"][incident_id]
             inc["active_hop_from"] = current_node
@@ -1597,20 +1756,59 @@ async def _handle_gateway_reception(
         inc["hops"] = hops
         inc["recorded_time"] = now
 
-    asyncio.create_task(_send_acknowledgement_back(packet, device, route, incident_id))
+    if IS_SERVERLESS:
+        await _send_acknowledgement_back(packet, device, route, incident_id)
+    else:
+        asyncio.create_task(_send_acknowledgement_back(packet, device, route, incident_id))
     await _broadcast_state()
 
 
 async def _send_acknowledgement_back(
     packet: MessagePacket, device: SurvivorDevice, route: List[str], incident_id: str
 ):
-    """Send the acknowledgement back to the originating survivor."""
-    if route and len(route) > 1:
-        for i in range(len(route) - 1, 0, -1):
-            await asyncio.sleep(0.3)
+    """Traverse reverse mesh path from Home Base Server back to survivor and persist ACK."""
+    rev_route = list(reversed(route)) if route and len(route) > 1 else [simulation_state["base_station"].device_id, device.device_id]
+    current_pos = rev_route[0]
+    target_id = device.device_id
+    ack_delivered = True
+    actual_ack_path = [current_pos]
 
+    idx = 0
+    while current_pos != target_id and idx < 12:
+        idx += 1
+        graph = _build_network_graph()
+        intended_next = rev_route[idx] if idx < len(rev_route) else target_id
+        reachable_nbrs = {
+            (lk.receiver_id if lk.sender_id == current_pos else lk.sender_id)
+            for lk in graph.get(current_pos, [])
+        }
+        if intended_next not in reachable_nbrs:
+            rerouted = find_routing_path(graph, current_pos, target_id, max_hops=10)
+            if not rerouted or len(rerouted) < 2:
+                ack_delivered = False
+                break
+            intended_next = rerouted[1]
+            rev_route = actual_ack_path[:-1] + rerouted
+
+        await _broadcast_hop_event(packet, current_pos, intended_next, rev_route, "ACK_IN_TRANSIT")
+        await asyncio.sleep(min(0.18, simulation_state["config"]["transmission_delay"]))
+        actual_ack_path.append(intended_next)
+        current_pos = intended_next
+
+    if not ack_delivered or current_pos != target_id:
+        await _record_security_event(
+            "ack_return_blocked",
+            packet.message_id,
+            device.device_id,
+            f"Return mesh path severed at {current_pos}; ACK queued for reconnection",
+        )
+        await _broadcast_state()
+        return
+
+    now = time.time()
     if incident_id in simulation_state["incidents"]:
         simulation_state["incidents"][incident_id]["acknowledgement_received"] = True
+        simulation_state["incidents"][incident_id]["ack_route"] = actual_ack_path
 
     conn = get_db()
     cur = conn.cursor()
@@ -1619,6 +1817,13 @@ async def _send_acknowledgement_back(
         UPDATE incidents SET acknowledgement_received = 1 WHERE id = ?
         """,
         (incident_id,),
+    )
+    cur.execute(
+        """
+        INSERT OR REPLACE INTO incident_acknowledgements (id, incident_id, device_id, acknowledged_by, status, delivered_at, created_at)
+        VALUES (?, ?, ?, ?, 'DELIVERED', ?, ?)
+        """,
+        (str(uuid.uuid4()), incident_id, device.device_id, simulation_state["base_station"].device_id, now, now),
     )
     conn.commit()
     conn.close()
@@ -1694,8 +1899,33 @@ async def _handle_no_route(packet: MessagePacket, device: SurvivorDevice, incide
     conn.commit()
     conn.close()
 
-    asyncio.create_task(_retry_sos_packet(packet, device, incident_id))
+    if not IS_SERVERLESS:
+        asyncio.create_task(_retry_sos_packet(packet, device, incident_id))
     await _broadcast_state()
+
+
+async def _flush_queued_packets():
+    """Immediately attempt delivery of any QUEUED buffered packets when topology improves."""
+    bs = simulation_state.get("base_station")
+    if not bs or not bs.is_online:
+        return
+    graph = _build_network_graph()
+    target_id = bs.device_id
+    for inc_id, inc in list(simulation_state["incidents"].items()):
+        if inc.get("status") != "QUEUED":
+            continue
+        pkt_id = inc.get("packet_id")
+        pkt = simulation_state["packets"].get(pkt_id)
+        dev = next((d for d in simulation_state["devices"].values() if d.device_id == inc.get("device_id")), None)
+        if not pkt or not dev:
+            continue
+        start_id = pkt.buffered_at_node or dev.device_id
+        route = find_routing_path(graph, start_id, target_id, max_hops=10)
+        if not route and start_id != dev.device_id:
+            route = find_routing_path(graph, dev.device_id, target_id, max_hops=10)
+        if route:
+            pkt.lost = False
+            await _execute_route_hops(pkt, dev, route, inc_id)
 
 
 async def _retry_sos_packet(packet: MessagePacket, device: SurvivorDevice, incident_id: str):
@@ -1744,12 +1974,14 @@ async def _retry_sos_packet(packet: MessagePacket, device: SurvivorDevice, incid
 
 async def _broadcast_state():
     """Broadcast current simulation state to all WebSocket clients."""
+    ver = _bump_version()
     disconnected = set()
     for ws in simulation_state["web_connections"]:
         try:
             await ws.send_json(
                 {
                     "type": "state_update",
+                    "version": ver,
                     "clock": simulation_state["clock"],
                     "device_count": len(simulation_state["devices"]),
                     "packet_count": len(simulation_state["packets"]),
@@ -1812,8 +2044,8 @@ async def assign_incident_team(incident_id: str, req: IncidentAssignRequest):
     conn = get_db()
     cur = conn.cursor()
     cur.execute(
-        "UPDATE incidents SET status = 'RESCUE_ASSIGNED' WHERE id = ?",
-        (incident_id,),
+        "UPDATE incidents SET status = 'RESCUE_ASSIGNED', rescue_team_id = ? WHERE id = ?",
+        (req.rescue_team_id, incident_id),
     )
     conn.commit()
     conn.close()
@@ -1847,27 +2079,7 @@ async def resolve_incident(incident_id: str):
 @app.get("/api/messages")
 async def list_messages():
     """List recent encrypted SOS message packets."""
-    return {
-        "messages": [
-            {
-                "id": pkt.id,
-                "message_id": pkt.message_id,
-                "sender_id": pkt.sender_id,
-                "recipient_id": pkt.recipient_id,
-                "status": pkt.status,
-                "hop_count": pkt.hop_count,
-                "active_hop_from": pkt.active_hop_from,
-                "active_hop_to": pkt.active_hop_to,
-                "route_path": pkt.route_path,
-                "buffered_at_node": pkt.buffered_at_node,
-                "retry_count": pkt.retry_count,
-                "payload_nonce": pkt.payload_nonce,
-                "payload_auth_tag": pkt.payload_auth_tag,
-                "lost": pkt.lost,
-            }
-            for pkt in simulation_state["packets"].values()
-        ]
-    }
+    return {"messages": _serialize_messages()}
 
 
 @app.get("/api/security-events")
@@ -1949,6 +2161,8 @@ async def control_node(node_control: NodePowerState):
         conn.close()
 
     await _recalculate_all_links()
+    if node_control.is_powered_on and not node_control.is_sleeping:
+        await _flush_queued_packets()
     return {"success": True, "device_id": device.device_id, "status": device.status}
 
 
@@ -1956,24 +2170,27 @@ async def control_node(node_control: NodePowerState):
 async def control_base_station(ctrl: BaseStationControl):
     """Toggle Home Base Station Server online / outage state."""
     await ensure_initialized()
-    bs = simulation_state["base_station"]
-    bs.is_online = ctrl.is_online
-    bs.status = "online" if ctrl.is_online else "offline"
-    if not ctrl.is_online:
-        await _record_security_event(
-            "base_station_outage",
-            None,
-            bs.device_id,
-            "Home Base Station Server entered OUTAGE; mesh nodes will store-and-forward via peer relays",
-        )
-    else:
-        await _record_security_event(
-            "base_station_restored",
-            None,
-            bs.device_id,
-            "Home Base Station Server restored ONLINE; queued mesh packets flushing",
-        )
-    await _recalculate_all_links()
+    async with STATE_LOCK:
+        bs = simulation_state["base_station"]
+        bs.is_online = ctrl.is_online
+        bs.status = "online" if ctrl.is_online else "offline"
+        if not ctrl.is_online:
+            await _record_security_event(
+                "base_station_outage",
+                None,
+                bs.device_id,
+                "Home Base Station Server entered OUTAGE; mesh nodes will store-and-forward via peer relays",
+            )
+        else:
+            await _record_security_event(
+                "base_station_restored",
+                None,
+                bs.device_id,
+                "Home Base Station Server restored ONLINE; queued mesh packets flushing",
+            )
+        await _recalculate_all_links()
+        if ctrl.is_online:
+            await _flush_queued_packets()
     return {"success": True, "is_online": bs.is_online, "status": bs.status}
 
 
@@ -1981,8 +2198,10 @@ async def control_base_station(ctrl: BaseStationControl):
 async def update_communication_radius(radius_update: CommunicationRadiusUpdate):
     """Update the communication radius for all links."""
     await ensure_initialized()
-    simulation_state["config"]["communication_radius"] = radius_update.radius_metres
-    await _recalculate_all_links()
+    async with STATE_LOCK:
+        simulation_state["config"]["communication_radius"] = radius_update.radius_metres
+        await _recalculate_all_links()
+        await _flush_queued_packets()
     return {
         "success": True,
         "communication_radius": simulation_state["config"]["communication_radius"],
@@ -2077,6 +2296,8 @@ async def get_offline_map_tile(z: int, x: int, y: int):
     Generate deterministic 256x256 topographic survey map tiles locally
     so Rescue Command & Network Simulator operate 100% offline with zero internet.
     """
+    if z < 0 or z > 22 or x < 0 or y < 0 or x >= (1 << z) or y >= (1 << z):
+        raise HTTPException(status_code=400, detail="Invalid map tile coordinates")
     img = Image.new("RGB", (256, 256), (238, 242, 246))
     draw = ImageDraw.Draw(img)
 
@@ -2127,6 +2348,7 @@ async def health_check():
     bs = simulation_state["base_station"]
     return {
         "status": "healthy",
+        "version": simulation_state.get("version", 1),
         "simulation_clock": simulation_state["clock"],
         "device_count": len(simulation_state["devices"]),
         "packet_count": len(simulation_state["packets"]),
@@ -2136,6 +2358,29 @@ async def health_check():
         "scenario_id": simulation_state["scenario_id"],
         "base_station_online": bool(bs and bs.is_online),
         "encryption": "AES-256-GCM",
+    }
+
+
+@app.get("/api/simulation/snapshot")
+async def simulation_snapshot():
+    """Unified single-request snapshot for efficient frontend & serverless syncing."""
+    await ensure_initialized()
+    bs = simulation_state["base_station"]
+    dev_payload = _serialize_devices()
+    return {
+        "version": simulation_state.get("version", 1),
+        "status": "healthy",
+        "simulation_clock": simulation_state["clock"],
+        "communication_radius": simulation_state["config"]["communication_radius"],
+        "scenario_id": simulation_state["scenario_id"],
+        "base_station_online": bool(bs and bs.is_online),
+        "encryption": "AES-256-GCM",
+        "devices": dev_payload["devices"],
+        "base_station": dev_payload["base_station"],
+        "links": _serialize_links(),
+        "incidents": simulation_state["incidents"],
+        "messages": _serialize_messages(),
+        "security_events": simulation_state["security_events"],
     }
 
 

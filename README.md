@@ -56,6 +56,8 @@ All three tabs share one live Redux + FastAPI backend simulation state:
 
 ```text
 RESQFIND_sim/
+├── .github/
+│   └── workflows/ci.yml                 # Automated CI (pytest + npm test + Vite build)
 ├── api/
 │   └── index.py                           # Vercel serverless FastAPI entrypoint
 ├── backend/
@@ -101,12 +103,16 @@ RESQFIND_sim/
 │       ├── hooks/useNavigation.jsx
 │       ├── services/
 │       │   ├── scenarioService.jsx
-│       │   └── simulationService.jsx      # REST + WebSocket sync with serverless polling fallback
+│       │   └── simulationService.jsx      # Unified /simulation/snapshot sync + WebSocket push
+│       ├── utils/
+│       │   └── simulationHelpers.js       # Shared geo conversions, HTML XSS escaping, route timing
 │       └── store/
 │           ├── store.jsx
 │           ├── index.jsx
 │           ├── selectors/index.jsx
 │           └── slices/{deviceSlice,incidentsSlice,linksSlice,modeSlice,simulationSlice}.jsx
+├── frontend/tests/
+│   └── simulation.test.mjs                # Automated frontend security, sync & asset unit tests
 ├── scripts/
 │   ├── start.bat                          # Windows one-click launcher (checks deps, frees ports, opens browser)
 │   └── start.sh                           # Linux / macOS launcher
@@ -157,8 +163,9 @@ npm run dev
 ## Cloud Deployment (Docker-Free)
 
 This repository deploys cleanly without Docker using single-origin hosting:
-- **Vercel**: Uses `vercel.json` + `api/index.py` + `requirements.txt`. Builds `frontend/dist` (`--include=dev --legacy-peer-deps`) and routes `/api/*` requests directly to FastAPI, while `simulationService.jsx` automatically uses fast REST polling when WebSockets are unavailable on serverless runtimes.
-- **Render**: Uses `render.yaml` (`pip install -r requirements.txt && npm --prefix frontend install --include=dev --legacy-peer-deps && npm --prefix frontend run build`) and starts `uvicorn app.main:app` serving both WebSockets and the compiled `frontend/dist` bundle from a single web service.
+- **Vercel**: Uses `vercel.json` + `api/index.py` + `requirements.txt`. Builds `frontend/dist` (`--include=dev --legacy-peer-deps`) and routes `/api/*` requests directly to FastAPI with synchronous serverless SOS routing/ACK completion (`IS_SERVERLESS`), SQLite cold-start recovery, and single-snapshot `2s` fallback polling (`GET /api/simulation/snapshot`). Note: Vercel `/tmp` storage is instance-local scratch storage rather than a multi-region managed database—for multi-instance concurrent traffic on persistent hosts, deploy as a single stateful service on **Render**.
+- **Render (Recommended for Live Multi-Judge Demos)**: Uses `render.yaml` (`pip install -r requirements.txt && npm --prefix frontend install --include=dev --legacy-peer-deps && npm --prefix frontend run build`) and starts `uvicorn app.main:app`, keeping live WebSockets, bidirectional state, and SQLite persistence in one unified service.
+- **Public Deployment Protection**: Set `RESQFIND_API_KEY` (plus `VITE_API_KEY` and `CORS_ORIGINS` if cross-origin) in your host environment variables before exposing a public URL to restrict state-changing `POST`/`PUT`/`DELETE` routes.
 
 ---
 
@@ -166,27 +173,30 @@ This repository deploys cleanly without Docker using single-origin hosting:
 
 - **Authenticated Encryption**: Uses real `AES-256-GCM` (`cryptography.hazmat.primitives.ciphers.aead.AESGCM`) with per-session demo keys (`never hardcode production secrets`).
 - **Replay & Integrity Protection**: Enforceable device identities, sequence numbers, replay protection (`(device_id, nonce_hex)` cache + monotonic sequence verification), and 16-byte authentication tag validation (`never reuse nonces`).
+- **Map & Input Hardening**: All dynamic identifiers rendered into Leaflet HTML markers (`AgentIcons.jsx`) are HTML-escaped, and Pydantic models enforce numeric/string bounds on positions, radio radii, team IDs, and tile indices.
 - **Tamper Handling**: Modified ciphertexts or auth tags are rejected cleanly (`status = "REJECTED"`) and logged under `/api/security-events`.
-- **Database Commit Integrity**: `RECORDED` state and return ACK occur strictly inside post-commit handling—simulated SQLite failures mark `RECEIVED_DB_ERROR` rather than falsely claiming persistence.
+- **Database Commit Integrity**: `RECORDED` state triggers strictly inside post-commit handling—simulated SQLite failures mark `RECEIVED_DB_ERROR` rather than falsely claiming persistence; return ACKs traverse the physical reverse mesh path rather than assuming success.
 
 ---
 
 ## Automated Testing
 
-Run the full backend integration, cryptography, routing, outage-recovery, DB-failure, and offline tile test suite from the repository root:
+Run both the backend pytest battery (`13` end-to-end tests) and the frontend unit tests (`npm test`):
 
 ```bash
 python -B -m pytest backend/tests/test_simulation.py -v
+npm --prefix frontend test
 ```
 
-Core test coverage verifies:
-1. Health check & 10-survivor relay-free DigiMesh (`3000 m` default radius, `AES-256-GCM`)
-2. Direct (1-hop) and multi-hop (`5 km+`) peer-survivor SOS routing + replay blocking + Rescue Command lifecycle
+Verified test coverage includes:
+1. Health check, unified `/api/simulation/snapshot` monotonic versioning, and 10-survivor relay-free DigiMesh (`3000 m` default radius, `AES-256-GCM`)
+2. Direct (1-hop) and multi-hop (`5 km+`) peer-survivor SOS routing + replay blocking + Rescue Command lifecycle + SQLite `rescue_team_id` persistence
 3. Concurrent 10-survivor SOS storm with 10 distinct nonces & full `RECORDED` delivery
-4. Ciphertext/tag tamper detection (`REJECTED` + security log)
-5. Gateway outage peer buffering + automatic recovery delivery
-6. Dynamic node dragging from multi-hop (`5.1 km`) into direct gateway range (`1.0 km`)
-7. Packet-loss retry recovery, delayed ACK delivery, DB-write failure handling (never falsely marking `RECORDED`), duplicate SOS rejection, node sleep battery drain, and offline map PNG tile generation
+4. Ciphertext/tag tamper detection (`REJECTED` + security log) & reverse-mesh ACK blocking when an intermediate node powers off
+5. Gateway outage peer buffering, recovery flushing, cold-start SQLite incident restoration, and scenario incident cleanup
+6. Dynamic node dragging from multi-hop (`5.1 km`) into direct gateway range (`1.0 km`) & input validation bounds (`422` / `400`)
+7. Packet-loss retry recovery, DB-write failure handling (never falsely marking `RECORDED`), duplicate SOS rejection, TX/sleep battery drain, and offline map PNG tile generation
+8. Frontend HTML XSS escaping (`escapeHtml`), snapshot version deduplication, route animation completion gating, geo coordinate conversions, and hardware image asset presence
 
 ---
 
@@ -197,10 +207,11 @@ Core test coverage verifies:
 
 ---
 
-## Known Limitations
+## Hardware vs. Simulation Scope (Technical Clarity)
 
-- Radio link quality and propagation are geometric approximations rather than full RF multipath / terrain attenuation solvers.
-- GPS coordinates, battery drain, and per-session demo encryption keys are simulated software abstractions pending physical Teensy 4.1 + XBee + Raspberry Pi hardware-in-the-loop integration and WPC ETA field certification.
+- Radio propagation uses geometric communication radii rather than full terrain multipath / Fresnel RF solvers.
+- Offline maps use deterministic synthetically generated local topographic PNG tiles (`/api/tiles/{z}/{x}/{y}.png`) rather than bundled commercial map tile extracts.
+- `AES-256-GCM` encryption executes genuinely in the Python backend using ephemeral session keys; embedded Teensy 4.1 C++ firmware + physical Digi XBee / Raspberry Pi 4B UART hardware-in-the-loop integration and WPC ETA RF certification are the next physical field step.
 
 ---
 

@@ -1,10 +1,11 @@
-/* AgentIcons.jsx - Clean Engineering Tactical Icons for Leaflet Maps */
+/* AgentIcons.jsx - Clean Engineering Tactical Icons for Leaflet Maps (XSS-safe) */
 import L from "leaflet"
+import { escapeHtml } from "../../utils/simulationHelpers"
 
 export function makeGatewayIcon(isOnline = true) {
   const stroke = isOnline ? "#15803d" : "#dc2626"
   const bg = isOnline ? "#f0fdf4" : "#fef2f2"
-  const statusText = isOnline ? "RPi4 HOME SERVER" : "SERVER OUTAGE"
+  const statusText = escapeHtml(isOnline ? "RPi4 HOME SERVER" : "SERVER OUTAGE")
   return L.divIcon({
     className: "",
     iconSize: [72, 54],
@@ -27,6 +28,8 @@ export function makeGatewayIcon(isOnline = true) {
 export function makeSurvivorIcon(deviceId, isSOS = false, status = "online") {
   const color = status !== "online" ? "#64748b" : isSOS ? "#dc2626" : "#ea580c"
   const bg = isSOS ? "#fef2f2" : "#ffffff"
+  const safeLabel = escapeHtml(String(deviceId || "NODE").replace("SURVIVOR-", "S"))
+  const prefix = isSOS ? "SOS " : ""
   return L.divIcon({
     className: "",
     iconSize: [58, 50],
@@ -40,12 +43,13 @@ export function makeSurvivorIcon(deviceId, isSOS = false, status = "online") {
             <path d="M18 8l2-2m-2-3l3-1" stroke="#1d4ed8"/>
           </svg>
         </div>
-        <span style="margin-top:2px;padding:1px 4px;border-radius:3px;background:#ffffff;color:#0f172a;font-family:monospace;font-size:8px;font-weight:700;border:1px solid ${color};white-space:nowrap;">${isSOS ? "SOS " : ""}${deviceId.replace("SURVIVOR-", "S")}</span>
+        <span style="margin-top:2px;padding:1px 4px;border-radius:3px;background:#ffffff;color:#0f172a;font-family:monospace;font-size:8px;font-weight:700;border:1px solid ${color};white-space:nowrap;">${prefix}${safeLabel}</span>
       </div>`,
   })
 }
 
 export function makeRescueTeamIcon(teamId) {
+  const safeTeam = escapeHtml(teamId || "RESCUE")
   return L.divIcon({
     className: "",
     iconSize: [58, 46],
@@ -58,7 +62,7 @@ export function makeRescueTeamIcon(teamId) {
             <path d="M12 8v6m-3-3h6"/>
           </svg>
         </div>
-        <span style="margin-top:2px;padding:1px 4px;border-radius:3px;background:#1d4ed8;color:#fff;font-family:monospace;font-size:8px;font-weight:700;white-space:nowrap;">${teamId}</span>
+        <span style="margin-top:2px;padding:1px 4px;border-radius:3px;background:#1d4ed8;color:#fff;font-family:monospace;font-size:8px;font-weight:700;white-space:nowrap;">${safeTeam}</span>
       </div>`,
   })
 }

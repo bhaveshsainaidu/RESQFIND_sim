@@ -71,15 +71,18 @@ export const DEVICE_COMPONENTS = {
 }
 
 function useCrispTexture(url) {
-  return useMemo(() => {
+  const tex = useMemo(() => {
     const loader = new THREE.TextureLoader()
-    const tex = loader.load(url)
-    tex.colorSpace = THREE.SRGBColorSpace
-    tex.anisotropy = 16
-    tex.minFilter = THREE.LinearMipmapLinearFilter
-    tex.magFilter = THREE.LinearFilter
-    return tex
+    const loaded = loader.load(url)
+    loaded.colorSpace = THREE.SRGBColorSpace
+    loaded.anisotropy = 16
+    loaded.minFilter = THREE.LinearMipmapLinearFilter
+    loaded.magFilter = THREE.LinearFilter
+    return loaded
   }, [url])
+
+  useEffect(() => () => tex.dispose(), [tex])
+  return tex
 }
 
 function WireTube({ points, color, radius = 0.045, highlighted = false }) {

@@ -1,5 +1,5 @@
 /* NetworkSimulator.jsx - 10 Draggable Survivor Mesh Testbed (Student Engineering Workbench) */
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useSelector, useDispatch } from "react-redux"
 import { Canvas } from "@react-three/fiber"
 import { Line, OrbitControls } from "@react-three/drei"
@@ -34,30 +34,16 @@ import {
   SurvivorPerson3D,
 } from "../../components3d/MeshAgents"
 import { makeGatewayIcon, makeSurvivorIcon } from "../map/AgentIcons"
+import {
+  BASE_LAT,
+  BASE_LON,
+  distMetres,
+  isIncidentRouteAnimating,
+  latLonToPos,
+  posToLatLon,
+} from "../../utils/simulationHelpers"
 
-const BASE_LAT = 52.14
-const BASE_LON = -9.52
 const SCALE_3D = 500
-
-function posToLatLon(pos) {
-  const x = pos?.x ?? 0
-  const y = pos?.y ?? 0
-  const lat = BASE_LAT + y / 111320.0
-  const lon = BASE_LON + x / (111320.0 * Math.cos((BASE_LAT * Math.PI) / 180))
-  return [lat, lon]
-}
-
-function latLonToPos(lat, lon) {
-  const y = Math.round((lat - BASE_LAT) * 111320.0)
-  const x = Math.round((lon - BASE_LON) * (111320.0 * Math.cos((BASE_LAT * Math.PI) / 180)))
-  return { x, y }
-}
-
-function distMetres(p1, p2) {
-  const dx = (p1?.x ?? 0) - (p2?.x ?? 0)
-  const dy = (p1?.y ?? 0) - (p2?.y ?? 0)
-  return Math.sqrt(dx * dx + dy * dy)
-}
 
 export const NetworkSimulator = () => {
   const dispatch = useDispatch()
@@ -75,6 +61,52 @@ export const NetworkSimulator = () => {
   const [showPeerRadii, setShowPeerRadii] = useState(true)
   const [mapMode, setMapMode] = useState("offline")
   const [statusMessage, setStatusMessage] = useState("")
+  const [radiusDraft, setRadiusDraft] = useState(null)
+  const [posDrafts, setPosDrafts] = useState({})
+  const debounceTimersRef = useRef({})
+
+  useEffect(() => {
+    setRadiusDraft(null)
+  }, [commRadius])
+
+  useEffect(() => {
+    const timers = debounceTimersRef.current
+    return () => Object.values(timers).forEach((t) => clearTimeout(t))
+  }, [])
+
+  const effectiveRadius = radiusDraft ?? commRadius
+
+  const scheduleDebounced = (key, fn, waitMs = 120) => {
+    if (debounceTimersRef.current[key]) {
+      clearTimeout(debounceTimersRef.current[key])
+    }
+    debounceTimersRef.current[key] = setTimeout(() => {
+      delete debounceTimersRef.current[key]
+      fn()
+    }, waitMs)
+  }
+
+  const getNodePos = (dev) => posDrafts[dev.device_id] || dev.position || { x: 0, y: 0, z: 0 }
+
+  const handleSliderPosition = (dev, axis, value) => {
+    const current = getNodePos(dev)
+    const nextPos = { ...current, [axis]: Number(value) }
+    setPosDrafts((prev) => ({ ...prev, [dev.device_id]: nextPos }))
+    scheduleDebounced(`pos-${dev.device_id}`, async () => {
+      await updateDevicePosition(dev.device_id, nextPos.x, nextPos.y, 0, dispatch)
+      setPosDrafts((prev) => {
+        const copy = { ...prev }
+        delete copy[dev.device_id]
+        return copy
+      })
+    })
+  }
+
+  const handleRadiusSlider = (val) => {
+    const num = Number(val)
+    setRadiusDraft(num)
+    scheduleDebounced("radius", () => updateCommunicationRadius(num, dispatch))
+  }
 
   const survivors = Object.values(devices)
     .filter((d) => d.type === "survivor")
@@ -92,6 +124,7 @@ export const NetworkSimulator = () => {
   )
 
   const activeIncidents = Object.values(incidents).filter((i) => i.status !== "RESOLVED")
+  const nowSec = Date.now() / 1000
   const activeHops = messages.filter((m) => m.active_hop_from && m.active_hop_to)
 
   // Aim Home Server Yagi-Uda toward selected or latest SOS survivor
@@ -186,15 +219,15 @@ export const NetworkSimulator = () => {
           <div className="control-group">
             <label className="control-label flex justify-between">
               <span>XBee Antenna Radius</span>
-              <span className="font-mono text-blue-700">{(commRadius / 1000).toFixed(2)} km ({commRadius} m)</span>
+              <span className="font-mono text-blue-700">{(effectiveRadius / 1000).toFixed(2)} km ({effectiveRadius} m)</span>
             </label>
             <input
               type="range"
               min="500"
               max="10000"
               step="100"
-              value={commRadius}
-              onChange={(e) => updateCommunicationRadius(Number(e.target.value), dispatch)}
+              value={effectiveRadius}
+              onChange={(e) => handleRadiusSlider(e.target.value)}
               className="w-full accent-blue-700"
             />
             <div className="grid grid-cols-3 gap-1.5 mt-1.5">
@@ -353,42 +386,26 @@ export const NetworkSimulator = () => {
                   </div>
                   <div className="grid grid-cols-2 gap-1.5 text-[10px] text-slate-600">
                     <label>
-                      X: {Math.round(dev.position?.x ?? 0)}m
+                      X: {Math.round(getNodePos(dev).x ?? 0)}m
                       <input
                         type="range"
                         min="-7000"
                         max="7000"
                         step="100"
-                        value={dev.position?.x ?? 0}
-                        onChange={(e) =>
-                          updateDevicePosition(
-                            dev.device_id,
-                            Number(e.target.value),
-                            dev.position?.y ?? 0,
-                            0,
-                            dispatch
-                          )
-                        }
+                        value={getNodePos(dev).x ?? 0}
+                        onChange={(e) => handleSliderPosition(dev, "x", e.target.value)}
                         className="w-full accent-blue-700"
                       />
                     </label>
                     <label>
-                      Y: {Math.round(dev.position?.y ?? 0)}m
+                      Y: {Math.round(getNodePos(dev).y ?? 0)}m
                       <input
                         type="range"
                         min="-7000"
                         max="7000"
                         step="100"
-                        value={dev.position?.y ?? 0}
-                        onChange={(e) =>
-                          updateDevicePosition(
-                            dev.device_id,
-                            dev.position?.x ?? 0,
-                            Number(e.target.value),
-                            0,
-                            dispatch
-                          )
-                        }
+                        value={getNodePos(dev).y ?? 0}
+                        onChange={(e) => handleSliderPosition(dev, "y", e.target.value)}
                         className="w-full accent-blue-700"
                       />
                     </label>
@@ -493,15 +510,16 @@ export const NetworkSimulator = () => {
                 {activeIncidents.map((inc) => {
                   const path = inc.route_path || []
                   if (path.length < 2) return null
+                  const animating = isIncidentRouteAnimating(inc, nowSec)
                   return (
                     <Polyline
                       key={`anim-route-${inc.incident_id}`}
                       positions={path.map((nodeId) => posToLatLon(findNodePosition(nodeId)))}
                       pathOptions={{
-                        color: inc.status === "QUEUED" ? "#2563eb" : "#dc2626",
-                        weight: 5,
-                        opacity: 0.95,
-                        className: "animated-sos-line",
+                        color: inc.status === "QUEUED" ? "#2563eb" : animating ? "#dc2626" : "#15803d",
+                        weight: animating ? 5 : 3.5,
+                        opacity: animating ? 0.95 : 0.7,
+                        className: animating ? "animated-sos-line" : "",
                       }}
                     />
                   )
@@ -625,9 +643,23 @@ export const NetworkSimulator = () => {
                 {activeIncidents.map((inc) => {
                   const path = inc.route_path || []
                   if (path.length < 2) return null
+                  const animating = isIncidentRouteAnimating(inc, nowSec)
                   return path.slice(0, -1).map((nodeId, idx) => {
                     const p1 = findNodePosition(nodeId)
                     const p2 = findNodePosition(path[idx + 1])
+                    if (!animating) {
+                      return (
+                        <Line
+                          key={`3d-route-static-${inc.incident_id}-${idx}`}
+                          points={[
+                            [p1.x / SCALE_3D, p1.y / SCALE_3D, 1.05],
+                            [p2.x / SCALE_3D, p2.y / SCALE_3D, 1.05],
+                          ]}
+                          color="#15803d"
+                          lineWidth={2.5}
+                        />
+                      )
+                    }
                     return (
                       <AnimatedPacket3D
                         key={`3d-route-${inc.incident_id}-${idx}`}

@@ -274,3 +274,71 @@ def test_duplicate_sos_prevention_sleep_battery_and_max_retries_fail(client):
             break
         time.sleep(0.05)
     assert client.get("/api/incidents").json()["incidents"][r3["incident_id"]]["status"] == "FAILED"
+
+
+def test_snapshot_versioning_and_validation_bounds(client):
+    snap1 = client.get("/api/simulation/snapshot").json()
+    v1 = snap1["version"]
+    assert len(snap1["devices"]) == 10
+    assert snap1["base_station"]["device_id"] == "GATEWAY-001"
+
+    client.put("/api/devices/SURVIVOR-01/position", json={"x": 400, "y": 500, "z": 0})
+    snap2 = client.get("/api/simulation/snapshot").json()
+    assert snap2["version"] > v1
+
+    assert client.post("/api/network/radius", json={"radius_metres": 10}).status_code == 422
+    assert client.put("/api/devices/SURVIVOR-01/position", json={"x": 999999, "y": 0, "z": 0}).status_code == 422
+    assert client.get("/api/tiles/99/0/0.png").status_code == 400
+
+
+def test_team_persistence_cold_start_recovery_and_scenario_clear(client):
+    sos = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": True}).json()
+    inc_id = sos["incident_id"]
+    for _ in range(25):
+        inc = client.get("/api/incidents").json()["incidents"][inc_id]
+        if inc["delivery_state"] == "RECORDED" and inc["acknowledgement_received"] is True:
+            break
+        time.sleep(0.08)
+
+    assign_resp = client.post(
+        f"/api/incidents/{inc_id}/assign",
+        json={"rescue_team_id": "RESCUE-BRAVO"},
+    )
+    assert assign_resp.status_code == 200
+    assert assign_resp.json()["incident"]["rescue_team_id"] == "RESCUE-BRAVO"
+
+    # Simulate serverless cold start: wipe in-memory topology/incidents while keeping SQLite
+    main.simulation_state["devices"] = {}
+    main.simulation_state["incidents"] = {}
+    snap = client.get("/api/simulation/snapshot").json()
+    assert inc_id in snap["incidents"]
+    assert snap["incidents"][inc_id]["rescue_team_id"] == "RESCUE-BRAVO"
+
+    # Switching scenarios clears old incidents cleanly
+    client.post("/api/scenarios/load?scenario_name=earthquake")
+    assert client.get("/api/incidents").json()["incidents"] == {}
+
+
+def test_reverse_ack_blocked_and_continuous_radio_battery_drain(client):
+    # Power off SURVIVOR-02 and place it just before ACK: verify radio TX drains battery
+    b_start = client.get("/api/devices/SURVIVOR-01").json()["battery"]["percentage"]
+    r1 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-01", "force_immediate": True}).json()
+    assert client.get("/api/devices/SURVIVOR-01").json()["battery"]["percentage"] < b_start
+
+    # Sever return path immediately while SURVIVOR-06 is transmitting through SURVIVOR-05
+    r6 = client.post("/api/sos/activate", json={"device_id": "SURVIVOR-06", "force_immediate": True}).json()
+    iid6 = r6["incident_id"]
+    for _ in range(25):
+        if client.get("/api/incidents").json()["incidents"][iid6]["delivery_state"] == "RECORDED":
+            break
+        time.sleep(0.05)
+
+    # Cut SURVIVOR-06 offline directly and verify reverse ACK detects blocked return path
+    pkt6 = main.simulation_state["packets"][r6["packet_id"]]
+    dev6 = next(d for d in main.simulation_state["devices"].values() if d.device_id == "SURVIVOR-06")
+    client.post("/api/network/node-control", json={"node_id": "SURVIVOR-06", "is_powered_on": False, "is_sleeping": False})
+    main.simulation_state["incidents"][iid6]["acknowledgement_received"] = False
+    import asyncio
+    asyncio.run(main._send_acknowledgement_back(pkt6, dev6, ["SURVIVOR-06", "SURVIVOR-05", "GATEWAY-001"], iid6))
+    assert client.get("/api/incidents").json()["incidents"][iid6]["acknowledgement_received"] is False
+    assert any(e["event_type"] == "ack_return_blocked" for e in client.get("/api/security-events").json()["events"])

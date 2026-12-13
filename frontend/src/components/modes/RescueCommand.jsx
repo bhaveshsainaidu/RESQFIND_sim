@@ -23,31 +23,11 @@ import {
   makeRescueTeamIcon,
   makeSurvivorIcon,
 } from "../map/AgentIcons"
-
-const BASE_LAT = 52.14
-const BASE_LON = -9.52
-
-function posToLatLon(pos) {
-  const x = pos?.x ?? 0
-  const y = pos?.y ?? 0
-  const lat = BASE_LAT + y / 111320.0
-  const lon = BASE_LON + x / (111320.0 * Math.cos((BASE_LAT * Math.PI) / 180))
-  return [lat, lon]
-}
-
-function haversineDistance(lat1, lon1, lat2, lon2) {
-  if (!lat1 && !lon1 && !lat2 && !lon2) return 0
-  const R = 6371e3
-  const p1 = (lat1 * Math.PI) / 180
-  const p2 = (lat2 * Math.PI) / 180
-  const dp = ((lat2 - lat1) * Math.PI) / 180
-  const dl = ((lon2 - lon1) * Math.PI) / 180
-  const a =
-    Math.sin(dp / 2) * Math.sin(dp / 2) +
-    Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2)
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a))
-  return R * c
-}
+import {
+  haversineDistance,
+  isIncidentRouteAnimating,
+  posToLatLon,
+} from "../../utils/simulationHelpers"
 
 const IncidentBadge = ({ status }) => {
   const styles = {
@@ -209,17 +189,21 @@ export const RescueCommand = () => {
 
                 {incidentList
                   .filter((inc) => inc.status !== "RESOLVED" && (inc.route_path || []).length >= 2)
-                  .map((inc) => (
-                    <Polyline
-                      key={`rc-anim-${inc.incident_id}`}
-                      positions={(inc.route_path || []).map((id) => findNodeLatLon(id))}
-                      pathOptions={{
-                        color: inc.status === "QUEUED" ? "#2563eb" : "#dc2626",
-                        weight: 5,
-                        className: "animated-sos-line",
-                      }}
-                    />
-                  ))}
+                  .map((inc) => {
+                    const animating = isIncidentRouteAnimating(inc)
+                    return (
+                      <Polyline
+                        key={`rc-anim-${inc.incident_id}`}
+                        positions={(inc.route_path || []).map((id) => findNodeLatLon(id))}
+                        pathOptions={{
+                          color: inc.status === "QUEUED" ? "#2563eb" : animating ? "#dc2626" : "#15803d",
+                          weight: animating ? 5 : 3.5,
+                          opacity: animating ? 0.95 : 0.7,
+                          className: animating ? "animated-sos-line" : "",
+                        }}
+                      />
+                    )
+                  })}
               </MapContainer>
             </div>
           </div>
