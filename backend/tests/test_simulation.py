@@ -345,9 +345,27 @@ def test_reverse_ack_blocked_and_continuous_radio_battery_drain(client):
 
 
 def test_vercel_asgi_path_normalization_variants(client):
-    # 1. Explicit rewrite destination with __api_path query param
+    import json
+    from pathlib import Path
+
+    vercel_cfg = json.loads((Path(__file__).resolve().parents[2] / "vercel.json").read_text(encoding="utf-8"))
+    assert vercel_cfg.get("framework") is None
+    assert vercel_cfg.get("outputDirectory") == "frontend/dist"
+    assert "rewrites" not in vercel_cfg
+    routes = vercel_cfg.get("routes", [])
+    assert routes[0]["src"] == "^/api/(.+)$"
+    assert routes[0]["dest"] == "/api/index.py?__api_path=$1"
+    assert {"handle": "filesystem"} in routes
+
+    # 1. Explicit routes destination with __api_path query param
     r1 = client.get("/api/index.py?__api_path=health")
     assert r1.status_code == 200 and r1.json()["status"] == "healthy"
+
+    r1b = client.get("/api/index.py?__api_path=simulation/snapshot")
+    assert r1b.status_code == 200 and len(r1b.json()["devices"]) == 10
+
+    r1c = client.get("/api/index.py?__api_path=api/health")
+    assert r1c.status_code == 200 and r1c.json()["status"] == "healthy"
 
     # 2. Preserves real query params while stripping __api_path
     r2 = client.post("/api/index.py?__api_path=scenarios/load&scenario_name=earthquake")
@@ -362,6 +380,9 @@ def test_vercel_asgi_path_normalization_variants(client):
     # 4. Header-based rewrite recovery when path becomes /api/index.py
     r5 = client.get("/api/index.py", headers={"x-forwarded-uri": "/api/simulation/snapshot"})
     assert r5.status_code == 200 and len(r5.json()["devices"]) == 10
+
+    r5b = client.get("/api/index.py", headers={"x-vercel-original-url": "https://resqfind.vercel.app/api/simulation/snapshot?v=1"})
+    assert r5b.status_code == 200 and len(r5b.json()["devices"]) == 10
 
     r6 = client.get("/api/index.py", headers={"x-now-route-matches": "1=health"})
     assert r6.status_code == 200 and r6.json()["status"] == "healthy"

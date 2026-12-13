@@ -23,7 +23,7 @@ import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, unquote, urlencode
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect, HTTPException
@@ -70,7 +70,7 @@ _raw_origins = os.getenv(
     "http://localhost:5173,http://127.0.0.1:5173,http://localhost:8000,http://127.0.0.1:8000",
 )
 ALLOWED_ORIGINS = [o.strip() for o in _raw_origins.split(",") if o.strip()]
-for _env_host in ("VERCEL_URL", "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL"):
+for _env_host in ("VERCEL_URL", "VERCEL_BRANCH_URL", "VERCEL_PROJECT_PRODUCTION_URL", "RENDER_EXTERNAL_URL"):
     _val = os.getenv(_env_host, "").strip()
     if _val:
         _origin = _val if _val.startswith(("http://", "https://")) else f"https://{_val}"
@@ -180,7 +180,12 @@ class _VercelPathBridgeMiddleware:
 
         # Branch 1: __api_path present in query string — use it to reconstruct /api/subpath
         if captured_api_path is not None and captured_api_path not in ("index.py", "index", "$1"):
-            resolved_path = f"/api/{captured_api_path}" if captured_api_path else "/api"
+            if captured_api_path == "api" or captured_api_path.startswith("api/"):
+                resolved_path = f"/{captured_api_path}"
+            elif captured_api_path:
+                resolved_path = f"/api/{captured_api_path}"
+            else:
+                resolved_path = "/api"
 
         # Branch 2: orig_path is a placeholder (e.g., Vercel set scope path to /api/index.py)
         #   and __api_path was not actionable — try headers as fallback
@@ -193,7 +198,8 @@ class _VercelPathBridgeMiddleware:
             # Header fallbacks in order of reliability
             header_source = None
             for hname in ("x-vercel-original-url", "x-forwarded-uri", "x-original-uri", "x-rewrite-url", "x-invoke-path"):
-                hval = headers.get(hname, "").split("?", 1)[0].strip()
+                raw_hval = headers.get(hname, "").strip()
+                hval = urlsplit(raw_hval).path.strip() if raw_hval else ""
                 if hval and hval not in self._PLACEHOLDER_PATHS:
                     header_source = hval
                     break
